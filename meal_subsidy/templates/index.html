@@ -31,7 +31,7 @@
       </div>
     {% endif %}
 
-    <form id="import-form" action="{{ url_for('import_route') }}" method="post" enctype="multipart/form-data" class="form">
+    <form id="import-form" action="/import" method="post" enctype="multipart/form-data" class="form">
       <label>
         逐户 CSV 文件
         <input id="csv-file" type="file" name="file" accept=".csv,text/csv" required>
@@ -50,7 +50,7 @@
       <h2>没有文件？先试可试样例</h2>
       <p class="muted">样例含 3 条街道、16 户和若干漏答项；核定全区合资格户数为 8。</p>
       <div class="actions">
-        <form action="{{ url_for('sample_load') }}" method="post">
+        <form action="/sample/load" method="post">
           <button class="button" id="load-sample" type="submit" data-testid="load-sample">一键载入库内样例</button>
         </form>
         <a class="button ghost" href="{{ url_for('sample_csv') }}">下载样例 CSV</a>
@@ -84,6 +84,7 @@
       <div class="actions">
         <a class="button primary" href="{{ url_for('households_page') }}">查看逐户并回访</a>
         <a class="button" href="{{ url_for('compare_route') }}">比较两条街道</a>
+        <a class="button" href="{{ url_for('ledger_page') }}">台账续传/冲销核对</a>
       </div>
       {% if '人民路街道' in status.streets and '建设路街道' in status.streets %}
         <p class="muted">
@@ -107,6 +108,21 @@ H001,幸福街道,是,是
 H002,幸福街道,否,
 H003,幸福街道,,否</pre>
     <p class="muted">也支持英文表头 household_id, street, eligible, received，以及 yes/no、1/0、true/false。</p>
+  </div>
+</section>
+
+<section class="card" data-testid="home-ledger-entry">
+  <h2>回访说没领、台账却有发放？去台账冲销核对</h2>
+  <p class="muted">
+    给当前调查批续传台账 CSV（流水号、样本户号、发放或全额冲销、冲销另填原发放号）。
+    同批同号同内容只记一次，原单可后到；同号异文、跨户配对、冲销非发放流水、
+    两张冲销单指向同一笔发放都会整批退回。自动判定
+    <strong>账面已领 / 账面未领 / 待核（列所缺原发放号）/ 无记录</strong>，
+    并可按同一快照与街道最新调查答案核对不符户，不改答案。
+  </p>
+  <div class="actions">
+    <a class="button primary" href="{{ url_for('ledger_page') }}" data-testid="goto-ledger">进入台账续传与街道核对</a>
+    <a class="button ghost" href="{{ url_for('ledger_sample_csv') }}">下载台账样例 CSV</a>
   </div>
 </section>
 {% endblock %}

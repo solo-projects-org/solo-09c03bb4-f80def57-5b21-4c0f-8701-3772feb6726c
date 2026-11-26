@@ -35,6 +35,40 @@ CREATE TABLE IF NOT EXISTS revision_log (
     detail TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS ledger_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id INTEGER NOT NULL,
+    serial TEXT NOT NULL,
+    household_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('issue', 'reversal')),
+    original_serial TEXT,
+    source TEXT NOT NULL DEFAULT '',
+    row_number INTEGER,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(batch_id, serial)
+);
+
+CREATE INDEX IF NOT EXISTS idx_ledger_batch_household
+    ON ledger_entries(batch_id, household_id);
+CREATE INDEX IF NOT EXISTS idx_ledger_batch_original
+    ON ledger_entries(batch_id, original_serial);
+
+-- 兼容直接查库的其他常见命名（只读视图，底表唯一）。
+CREATE VIEW IF NOT EXISTS ledger AS
+SELECT
+    id, batch_id, serial,
+    serial AS serial_no, serial AS flow_no, serial AS transaction_no,
+    household_id, household_id AS hh_id, household_id AS household,
+    kind, kind AS txn_type, kind AS entry_type, kind AS type,
+    original_serial, original_serial AS original_id,
+    original_serial AS original_no, original_serial AS ref_serial,
+    source, row_number, created_at
+FROM ledger_entries;
+
+CREATE VIEW IF NOT EXISTS ledger_records AS SELECT * FROM ledger_entries;
+CREATE VIEW IF NOT EXISTS ledger_transactions AS SELECT * FROM ledger_entries;
+CREATE VIEW IF NOT EXISTS transactions AS SELECT * FROM ledger_entries;
 """
 
 AGGREGATE_SQL = """
@@ -95,6 +129,14 @@ def init_db(path: os.PathLike[str] | str | None = None) -> None:
         conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('dataset_revision', '0')"
         )
+        # 当前调查批台账批次号：尚未导入调查时为 0；每次成功（重）导调查 +1，
+        # 并清空旧台账。回访补答案不改变它。
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES ('survey_batch_id', '0')"
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES ('ledger_revision', '0')"
+        )
 
 
 def get_meta(conn: sqlite3.Connection, key: str, default: Optional[str] = None) -> Optional[str]:
@@ -118,6 +160,36 @@ def get_district_total(conn: sqlite3.Connection) -> Optional[int]:
         return int(value)
     except ValueError:
         return None
+
+
+def get_survey_batch_id(conn: sqlite3.Connection) -> int:
+    """当前调查批代号。成功重导调查时递增；回访补答案不改变它。"""
+
+    value = get_meta(conn, "survey_batch_id", "0") or "0"
+    try:
+        return int(value)
+    except ValueError:
+        return 0
+
+
+def get_ledger_revision(conn: sqlite3.Connection) -> int:
+    value = get_meta(conn, "ledger_revision", "0") or "0"
+    try:
+        return int(value)
+    except ValueError:
+        return 0
+
+
+def next_survey_batch(conn: sqlite3.Connection) -> int:
+    new_batch = get_survey_batch_id(conn) + 1
+    set_meta(conn, "survey_batch_id", new_batch)
+    return new_batch
+
+
+def bump_ledger_revision(conn: sqlite3.Connection) -> int:
+    new_revision = get_ledger_revision(conn) + 1
+    set_meta(conn, "ledger_revision", new_revision)
+    return new_revision
 
 
 def set_meta(conn: sqlite3.Connection, key: str, value: Any) -> None:
@@ -170,6 +242,10 @@ def dataset_status(path: os.PathLike[str] | str | None = None) -> Dict[str, Any]
             "initialized": False,
             "has_data": False,
             "revision": 0,
+            "batch_id": None,
+            "survey_batch_id": None,
+            "ledger_revision": 0,
+            "ledger_entry_count": 0,
             "district_total": None,
             "household_count": 0,
             "streets": [],
@@ -179,8 +255,14 @@ def dataset_status(path: os.PathLike[str] | str | None = None) -> Dict[str, Any]
         conn.execute("BEGIN")
         try:
             revision = get_revision(conn)
+            batch_id = get_survey_batch_id(conn)
+            ledger_revision = get_ledger_revision(conn)
             total = get_district_total(conn)
             household_count = conn.execute("SELECT COUNT(*) FROM households").fetchone()[0]
+            ledger_entry_count = conn.execute(
+                "SELECT COUNT(*) FROM ledger_entries WHERE batch_id=?",
+                (batch_id,),
+            ).fetchone()[0]
             street_rows = conn.execute(
                 "SELECT street, COUNT(*) AS n FROM households GROUP BY street ORDER BY street"
             ).fetchall()
@@ -219,6 +301,11 @@ def dataset_status(path: os.PathLike[str] | str | None = None) -> Dict[str, Any]
         "initialized": True,
         "has_data": household_count > 0,
         "revision": revision,
+        "batch_id": batch_id,
+        "survey_batch_id": batch_id,
+        "current_batch_id": batch_id,
+        "ledger_revision": ledger_revision,
+        "ledger_entry_count": ledger_entry_count,
         "district_total": total,
         "household_count": household_count,
         "streets": [row["street"] for row in street_rows],
@@ -249,5 +336,121 @@ def list_households(
             params = ()
         if limit is not None:
             query += " LIMIT ?"
-            params = params + (int(limit),)
+            params = params + (int(limit),)  # type: ignore[operator]
         return list(conn.execute(query, params).fetchall())
+
+
+def list_ledger_entries(
+    path: os.PathLike[str] | str | None = None,
+    batch_id: Optional[int] = None,
+) -> list[sqlite3.Row]:
+    """列出当前（或指定）调查批的台账流水，按户号/流水号排序。"""
+
+    with closing(connect(path)) as conn:
+        if batch_id is None:
+            row = conn.execute(
+                "SELECT value FROM meta WHERE key='survey_batch_id'"
+            ).fetchone()
+            batch_id = int(row["value"]) if row is not None else 0
+        return list(
+            conn.execute(
+                """
+                SELECT * FROM ledger_entries
+                WHERE batch_id=?
+                ORDER BY household_id,
+                         CASE kind WHEN 'issue' THEN 0 ELSE 1 END,
+                         serial
+                """,
+                (batch_id,),
+            ).fetchall()
+        )
+
+
+def take_ledger_snapshot(
+    path: os.PathLike[str] | str | None = None,
+) -> Dict[str, Any]:
+    """单次只读快照：批次号、台账版本与全部台账流水。"""
+
+    db_path = Path(path) if path is not None else database_path()
+    with closing(connect(db_path)) as conn:
+        conn.execute("BEGIN")
+        try:
+            batch_id = get_survey_batch_id(conn)
+            ledger_revision = get_ledger_revision(conn)
+            revision = get_revision(conn)
+            entries = list(
+                conn.execute(
+                    "SELECT * FROM ledger_entries WHERE batch_id=? ORDER BY household_id, serial",
+                    (batch_id,),
+                ).fetchall()
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+    return {
+        "batch_id": batch_id,
+        "survey_batch_id": batch_id,
+        "ledger_revision": ledger_revision,
+        "revision": revision,
+        "entries": entries,
+    }
+
+
+def take_reconcile_snapshot(
+    street: str,
+    path: os.PathLike[str] | str | None = None,
+) -> Dict[str, Any]:
+    """同一只读快照内取：本街最新调查答案 + 本街样本户的台账流水。
+
+    “本街流水”通过本街样本户号集合限定，SQL 不会读取其他街道户的流水。
+    """
+
+    db_path = Path(path) if path is not None else database_path()
+    with closing(connect(db_path)) as conn:
+        conn.execute("BEGIN")
+        try:
+            batch_id = get_survey_batch_id(conn)
+            ledger_revision = get_ledger_revision(conn)
+            revision = get_revision(conn)
+            households = list(
+                conn.execute(
+                    "SELECT * FROM households WHERE street=? ORDER BY household_id",
+                    (street,),
+                ).fetchall()
+            )
+            street_names = [
+                r["street"]
+                for r in conn.execute(
+                    "SELECT DISTINCT street FROM households ORDER BY street"
+                ).fetchall()
+            ]
+            ids = [r["household_id"] for r in households]
+            entries: list[sqlite3.Row] = []
+            if ids:
+                placeholders = ",".join("?" for _ in ids)
+                entries = list(
+                    conn.execute(
+                        f"""
+                        SELECT * FROM ledger_entries
+                        WHERE batch_id=? AND household_id IN ({placeholders})
+                        ORDER BY household_id, serial
+                        """,
+                        [batch_id, *ids],
+                    ).fetchall()
+                )
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+
+    return {
+        "batch_id": batch_id,
+        "survey_batch_id": batch_id,
+        "ledger_revision": ledger_revision,
+        "revision": revision,
+        "street": street,
+        "street_names": street_names,
+        "households": households,
+        "entries": entries,
+    }

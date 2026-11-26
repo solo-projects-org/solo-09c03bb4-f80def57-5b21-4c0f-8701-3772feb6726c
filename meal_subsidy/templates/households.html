@@ -8,7 +8,7 @@
       <p class="muted">只补空项，不覆盖已有答案；相同答案重复提交不会增加“新补项数”。</p>
     </div>
     <div class="actions">
-      <a class="button" href="{{ url_for('compare_route') }}">去比较街道</a>
+      <a class="button" href="/compare">去比较街道</a>
       <a class="button ghost" href="{{ url_for('index') }}">返回导入</a>
     </div>
   </div>
@@ -36,7 +36,7 @@
   {% endif %}
 
   {% if status and status.has_data %}
-  <form method="post" action="{{ url_for('callbacks_route') }}" class="batch-form">
+  <form method="post" action="/callbacks" class="batch-form">
     <label for="updates_text"><strong>成批补空（CSV 文本）</strong></label>
     <textarea id="updates_text" name="updates_text" rows="5"
       placeholder="{{ callback_example }}">{{ callback_text or callback_example }}</textarea>

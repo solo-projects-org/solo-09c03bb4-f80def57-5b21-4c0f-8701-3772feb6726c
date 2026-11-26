@@ -16,7 +16,18 @@ from flask import (
 )
 
 from .database import database_path, dataset_status, init_db, list_households
-from .services import BatchRejected, compare, import_csv, import_sample, submit_callbacks
+from .services import (
+    BatchRejected,
+    compare,
+    import_csv,
+    import_ledger,
+    import_sample,
+    import_sample_ledger,
+    ledger_state,
+    reconcile_street,
+    sample_ledger_path,
+    submit_callbacks,
+)
 
 
 def create_app(config: Dict[str, Any] | None = None) -> Flask:
@@ -34,10 +45,19 @@ def create_app(config: Dict[str, Any] | None = None) -> Flask:
     )
     app.config["DATABASE_PATH"] = configured_path
     app.config["JSON_AS_ASCII"] = False
+    # Flask 2.3+/3.x uses the JSON provider; keep Chinese readable in raw bodies.
+    try:
+        app.json.ensure_ascii = False
+    except AttributeError:
+        pass
     if config:
         app.config.update(config)
         # Do not let an alternate DB_PATH key diverge from our resolved path.
         app.config["DATABASE_PATH"] = configured_path
+        try:
+            app.json.ensure_ascii = False
+        except AttributeError:
+            pass
 
     db_path = Path(app.config["DATABASE_PATH"])
     init_db(db_path)
@@ -456,6 +476,289 @@ def create_app(config: Dict[str, Any] | None = None) -> Flask:
             result=result,
             comparison_error=comparison_error,
         )
+
+    # ------------------------------------------------------------------
+    # 台账流水续传、账面判定与按街道核对
+    # ------------------------------------------------------------------
+
+    def render_ledger_page(
+        *,
+        ledger_result: Any = None,
+        ledger_error: Any = None,
+        reconcile_result: Any = None,
+        reconcile_error: Any = None,
+        selected_street: str = "",
+        ledger_text: str = "",
+        status_code: int = 200,
+    ) -> Any:
+        return (
+            render_template(
+                "ledger.html",
+                status=dataset_status(db_path),
+                ledger=ledger_state(db_path),
+                ledger_result=ledger_result,
+                ledger_error=ledger_error,
+                reconcile_result=reconcile_result,
+                reconcile_error=reconcile_error,
+                selected_street=selected_street,
+                ledger_text=ledger_text,
+            ),
+            status_code,
+        )
+
+    def collect_ledger_payload() -> Tuple[Any, str, Any]:
+        batch_token: Any = None
+        content: Any = None
+        source_name = "json"
+
+        if request.is_json:
+            data = request.get_json(silent=True) or {}
+            if isinstance(data, dict):
+                batch_token = (
+                    data.get("batch_id")
+                    or data.get("survey_batch_id")
+                    or data.get("expected_batch_id")
+                    or data.get("batch")
+                )
+                content = (
+                    data.get("csv")
+                    or data.get("content")
+                    or data.get("data")
+                    or data.get("ledger_csv")
+                    or data.get("csv_text")
+                    or data
+                )
+            else:
+                content = data
+            return content, source_name, batch_token
+
+        batch_token = (
+            request.form.get("batch_id")
+            or request.form.get("survey_batch_id")
+            or request.args.get("batch_id")
+        )
+
+        uploaded = None
+        for upload_name in ("ledger_file", "file", "csv", "import_file", "ledger", "ledger_csv_file"):
+            candidate = request.files.get(upload_name)
+            if candidate is not None and candidate.filename:
+                uploaded = candidate
+                break
+        if uploaded is not None:
+            return uploaded.read(), uploaded.filename or "ledger.csv", batch_token
+
+        text = (
+            request.form.get("csv_text")
+            or request.form.get("ledger_csv")
+            or request.form.get("content")
+            or request.form.get("payload")
+            or request.form.get("csv")
+        )
+        if text and text.strip():
+            return text, "粘贴CSV", batch_token
+
+        if request.data:
+            return request.get_data(as_text=True), "raw-body", batch_token
+        return None, source_name, batch_token
+
+    def ledger_error_response(exc: BatchRejected, ledger_text: str = "") -> Any:
+        if wants_json():
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "error": exc.message,
+                        "message": exc.message,
+                        "errors": exc.errors,
+                        "details": exc.errors,
+                        "conflicts": exc.errors,
+                    }
+                ),
+                exc.status_code,
+            )
+        return render_ledger_page(
+            ledger_error={"message": exc.message, "errors": exc.errors},
+            ledger_text=ledger_text,
+            status_code=exc.status_code,
+        )
+
+    @app.get("/ledger")
+    @app.get("/ledger.html")
+    @app.get("/taizhang")
+    @app.get("/ledger/page")
+    def ledger_page() -> Any:
+        street = (request.args.get("street") or "").strip()
+        reconcile_result = None
+        reconcile_error = None
+        if street:
+            try:
+                reconcile_result = reconcile_street(db_path, street)
+            except BatchRejected as exc:
+                reconcile_error = {"message": exc.message, "errors": exc.errors}
+        return render_ledger_page(
+            reconcile_result=reconcile_result,
+            reconcile_error=reconcile_error,
+            selected_street=street,
+        )
+
+    @app.get("/api/ledger")
+    @app.get("/api/ledger/state")
+    @app.get("/api/ledger/status")
+    @app.get("/api/ledger/households")
+    @app.get("/api/ledger/verdicts")
+    @app.get("/api/transactions")
+    def api_ledger_state() -> Any:
+        state = ledger_state(db_path)
+        return jsonify({"ok": True, **dataset_status(db_path), "ledger": state, **state}), 200
+
+    @app.get("/api/ledger/household/<household_id>")
+    @app.get("/api/ledger/households/<household_id>")
+    def ledger_household_status_route(household_id: str) -> Any:
+        state = ledger_state(db_path)
+        verdict = state["by_household"].get(household_id)
+        if verdict is None:
+            from .ledger import adjudicate_household
+
+            verdict = adjudicate_household(household_id, [])
+        return jsonify({"ok": True, **verdict}), 200
+
+    @app.post("/ledger/import")
+    @app.post("/ledger/upload")
+    @app.post("/ledger/upload_csv")
+    @app.post("/ledger")
+    @app.post("/taizhang/import")
+    @app.post("/taizhang")
+    @app.post("/upload_ledger")
+    @app.post("/api/ledger/import")
+    @app.post("/api/ledger/upload")
+    @app.post("/api/ledger/upload_csv")
+    @app.post("/api/ledger/entries")
+    @app.post("/api/ledger/csv")
+    @app.post("/api/ledger_csv")
+    @app.post("/api/ledger-import")
+    @app.post("/api/ledger_upload")
+    @app.post("/api/upload/ledger")
+    @app.post("/api/transactions")
+    @app.post("/api/ledger-transactions")
+    @app.post("/api/ledger")
+    @app.post("/api/upload_ledger")
+    @app.post("/api/taizhang/import")
+    def ledger_import_route() -> Any:
+        content, source_name, batch_token = collect_ledger_payload()
+        text_kept = request.form.get("csv_text", "") if request.form else ""
+        if content is None:
+            exc = BatchRejected(
+                "没有收到台账 CSV 文件或流水内容。",
+                ["请选择台账 CSV，或在文本框粘贴：流水号,样本户号,发放或全额冲销,原发放号。"],
+            )
+            return ledger_error_response(exc, text_kept)
+
+        try:
+            result = import_ledger(
+                db_path,
+                content,
+                source_name=source_name,
+                expected_batch_id=batch_token,
+            )
+        except BatchRejected as exc:
+            return ledger_error_response(exc, text_kept)
+
+        if wants_json() or request.path.startswith("/api/"):
+            return jsonify(result), 200
+        return render_ledger_page(ledger_result=result)
+
+    @app.post("/ledger/sample/load")
+    @app.post("/api/ledger/sample/load")
+    def ledger_sample_load() -> Any:
+        try:
+            result = import_sample_ledger(db_path)
+        except BatchRejected as exc:
+            return ledger_error_response(exc)
+        if wants_json() or request.path.startswith("/api/"):
+            return jsonify(result), 200
+        return render_ledger_page(ledger_result=result)
+
+    @app.get("/ledger/sample/csv")
+    @app.get("/sample/ledger.csv")
+    def ledger_sample_csv() -> Any:
+        return send_file(
+            sample_ledger_path(),
+            as_attachment=True,
+            download_name="sample_ledger.csv",
+        )
+
+    def reconcile_street_arg() -> str:
+        data: Dict[str, Any] = {}
+        if request.is_json:
+            data = request.get_json(silent=True) or {}
+        source = {**request.args, **request.form, **data}
+        for key in ("street", "street_name", "street1", "街道", "街道名称", "q"):
+            value = source.get(key)
+            if value is not None and str(value).strip():
+                return str(value).strip()
+        return ""
+
+    @app.route("/reconcile", methods=["GET", "POST"])
+    @app.route("/reconcile/<path:street_path>", methods=["GET"])
+    @app.route("/ledger/reconcile", methods=["GET", "POST"])
+    @app.route("/ledger/check", methods=["GET", "POST"])
+    @app.route("/check", methods=["GET", "POST"])
+    @app.route("/street_check", methods=["GET", "POST"])
+    @app.route("/street-check", methods=["GET", "POST"])
+    @app.route("/api/reconcile", methods=["GET", "POST"])
+    @app.route("/api/reconcile/<path:street_path>", methods=["GET"])
+    @app.route("/api/reconciliation", methods=["GET", "POST"])
+    @app.route("/api/reconcile_street", methods=["GET", "POST"])
+    @app.route("/api/street/reconcile", methods=["GET", "POST"])
+    @app.route("/api/check", methods=["GET", "POST"])
+    @app.route("/api/street_check", methods=["GET", "POST"])
+    @app.route("/api/street-check", methods=["GET", "POST"])
+    @app.route("/api/ledger/reconcile", methods=["GET", "POST"])
+    @app.route("/api/ledger/check", methods=["GET", "POST"])
+    @app.route("/api/ledger/check-street", methods=["GET", "POST"])
+    def reconcile_route(street_path: str | None = None) -> Any:
+        street = reconcile_street_arg() or (street_path or "")
+        wants_api = request.path.startswith("/api/") or wants_json()
+
+        if not street:
+            if wants_api:
+                return (
+                    jsonify(
+                        {
+                            "ok": False,
+                            "error": "请提供 street（街道名称）。",
+                            "streets": dataset_status(db_path).get("streets", []),
+                        }
+                    ),
+                    400,
+                )
+            return render_ledger_page(selected_street="")
+
+        try:
+            result = reconcile_street(db_path, street)
+        except BatchRejected as exc:
+            if wants_api:
+                return (
+                    jsonify(
+                        {
+                            "ok": False,
+                            "error": exc.message,
+                            "message": exc.message,
+                            "errors": exc.errors,
+                            "details": exc.errors,
+                        }
+                    ),
+                    exc.status_code,
+                )
+            return render_ledger_page(
+                reconcile_error={"message": exc.message, "errors": exc.errors},
+                selected_street=street,
+                status_code=exc.status_code,
+            )
+
+        if wants_api:
+            return jsonify({"ok": True, **result}), 200
+        return render_ledger_page(reconcile_result=result, selected_street=street)
 
     @app.errorhandler(404)
     def not_found(exc: Exception) -> Any:

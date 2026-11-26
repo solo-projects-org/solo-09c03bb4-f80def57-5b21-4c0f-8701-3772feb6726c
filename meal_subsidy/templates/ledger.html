@@ -1,0 +1,288 @@
+{% extends "base.html" %}
+{% block title %}台账续传与冲销核对 · {{ app_name }}{% endblock %}
+{% block content %}
+
+<section class="card">
+  <div class="page-head">
+    <div>
+      <h1>台账续传、冲销配对与街道核对</h1>
+      <p class="muted">
+        回访说没领、台账却有发放时，先查该笔发放后来有没有被<strong>全额冲销</strong>。
+        台账列：<code>流水号, 样本户号, 发放或全额冲销, 原发放号</code>；冲销单另填原发放号。
+        同一调查批内<strong>同号同内容只记一次</strong>，原发放单允许后到。
+      </p>
+      <p class="muted small">
+        四类问题会<strong>整批退回、旧账不变</strong>：同号异文、跨户配对、冲销非发放流水、
+        两张冲销单指向同一笔发放。账面判定：未冲销发放→<strong>账面已领</strong>；
+        有冲销缺原单→<strong>待核</strong>并列所缺原发放号；无流水→<strong>无记录</strong>；
+        其余→<strong>账面未领</strong>。
+      </p>
+    </div>
+    <div class="actions">
+      <a class="button" href="{{ url_for('index') }}">导入调查</a>
+      <a class="button ghost" href="{{ url_for('households_page') }}">逐户/回访</a>
+    </div>
+  </div>
+
+  {% if ledger_error %}
+    <div class="alert error" role="alert" data-testid="ledger-error">
+      <strong>{{ ledger_error.message }}</strong>
+      {% if ledger_error.errors %}
+        <ul>{% for item in ledger_error.errors %}<li>{{ item }}</li>{% endfor %}</ul>
+      {% endif %}
+      <p>本次上传未写入任何流水，旧账保持不变。</p>
+    </div>
+  {% endif %}
+
+  {% if ledger_result %}
+    <div class="alert success" role="status" data-testid="ledger-success">
+      <strong>{{ ledger_result.message }}</strong>
+      <ul>
+        <li>当前调查批：<span data-testid="ledger-batch-id">第 {{ ledger_result.batch_id }} 批</span></li>
+        <li>新记流水：<span data-testid="ledger-inserted">{{ ledger_result.inserted }}</span> 笔</li>
+        <li>同号同内容重复（只记一次）：<span data-testid="ledger-duplicates">{{ ledger_result.duplicates }}</span> 笔</li>
+        <li>本批流水总数：{{ ledger_result.total_entries }} 笔</li>
+      </ul>
+    </div>
+  {% endif %}
+
+  <form id="ledger-upload-form" method="post"
+        action="/ledger/import"
+        enctype="multipart/form-data" class="batch-form" data-testid="ledger-upload-form">
+    <input type="hidden" name="batch_id" value="{{ status.batch_id if status and status.batch_id is not none else '0' }}">
+    <div class="grid two" style="gap:14px;">
+      <label>
+        <strong>选择台账 CSV（可多次续传）</strong>
+        <input id="ledger-file" type="file" name="ledger_file" accept=".csv,text/csv" data-testid="ledger-file">
+      </label>
+      <label>
+        <strong>或直接粘贴 CSV 文本</strong>
+        <textarea id="ledger-csv-text" name="csv_text" rows="4"
+          placeholder="流水号,样本户号,发放或全额冲销,原发放号&#10;LS001,H002,发放,&#10;LS002,H002,全额冲销,LS001">{{ ledger_text or '' }}</textarea>
+      </label>
+    </div>
+    <details>
+      <summary>台账 CSV 表头与示例</summary>
+      <p>规范表头为 <code>流水号,样本户号,业务类型,原发放号</code>（第三列也可直接叫“发放或全额冲销”）；
+         类型填 <code>发放</code> 或 <code>全额冲销</code>，冲销行必须填原发放号。支持 UTF-8/GB18030 与常见英文表头。</p>
+      <pre class="code">流水号,样本户号,发放或全额冲销,原发放号
+LS-F002,H002,发放,
+LS-C009,H009,全额冲销,LS-F009</pre>
+    </details>
+    <div class="actions">
+      <button class="button primary" id="ledger-submit" type="submit" data-testid="ledger-submit">续传台账并整批校验</button>
+    </div>
+  </form>
+
+  <div class="sample-box">
+    <h2>快速试用</h2>
+    <div class="actions">
+      <form action="/ledger/sample/load" method="post">
+        <button class="button" id="load-sample-ledger" type="submit" data-testid="load-sample-ledger">
+          一键载入账后台账样例（配合库内调查样例）
+        </button>
+      </form>
+      <a class="button ghost" href="{{ url_for('ledger_sample_csv') }}">下载台账样例 CSV</a>
+    </div>
+
+    <h3>先冲销、后补原单（H006 演示，可反复点，重复单不增计）</h3>
+    <div class="demo-steps">
+      <form method="post" action="/ledger/import" class="demo-step">
+        <input type="hidden" name="batch_id" value="{{ status.batch_id if status and status.batch_id is not none else '0' }}">
+        <input type="hidden" name="csv_text"
+               value="流水号,样本户号,发放或全额冲销,原发放号&#10;LS-DEMO-C1,H006,全额冲销,LS-DEMO-F1">
+        <button class="button" type="submit" data-testid="demo-reversal-first">
+          第 1 步：先传冲销单 LS-DEMO-C1 → 缺原单，H006 应判“待核”
+        </button>
+      </form>
+      <form method="post" action="/ledger/import" class="demo-step">
+        <input type="hidden" name="batch_id" value="{{ status.batch_id if status and status.batch_id is not none else '0' }}">
+        <input type="hidden" name="csv_text"
+               value="流水号,样本户号,发放或全额冲销,原发放号&#10;LS-DEMO-F1,H006,发放,">
+        <button class="button" type="submit" data-testid="demo-original-later">
+          第 2 步：后补原发放单 LS-DEMO-F1 → 配对完成，H006 应判“账面未领”
+        </button>
+      </form>
+    </div>
+  </div>
+</section>
+
+<section class="card">
+  <h1>按街道核对：账面判明结果 vs 最新调查答案</h1>
+  <p class="muted">
+    核对在<strong>同一只读快照</strong>内读取本街样本户、最新调查/回访答案和本街流水，
+    只标出“账面已判明（账面已领/账面未领）且与已答领取情况不符”的户；
+    <strong>不会修改任何答案</strong>，也不扫描其他街道的流水。“待核/无记录”不判为不符。
+  </p>
+
+  <form class="form compare-form" method="get" action="/reconcile" data-testid="reconcile-form">
+    <label>
+      选择/输入街道名称
+      <input list="street-options" id="reconcile-street" name="street"
+             value="{{ selected_street or '' }}" placeholder="例如：人民路街道" data-testid="reconcile-street">
+      <datalist id="street-options">
+        {% if status and status.streets %}
+          {% for street in status.streets %}<option value="{{ street }}"></option>{% endfor %}
+        {% endif %}
+      </datalist>
+    </label>
+    <div class="actions align-end">
+      <button class="button primary" id="reconcile-submit" type="submit" data-testid="reconcile-submit">按本街快照核对</button>
+    </div>
+  </form>
+
+  {% if reconcile_error %}
+    <div class="alert error" role="alert" data-testid="reconcile-error">
+      <strong>{{ reconcile_error.message }}</strong>
+      {% if reconcile_error.errors %}
+        <ul>{% for item in reconcile_error.errors %}<li>{{ item }}</li>{% endfor %}</ul>
+      {% endif %}
+    </div>
+  {% endif %}
+
+  {% if reconcile_result %}
+    <div class="result-meta muted" data-testid="reconcile-meta">
+      街道 <strong>{{ reconcile_result.street }}</strong>；
+      同一快照：调查版本 r{{ reconcile_result.revision }}、
+      调查批第 {{ reconcile_result.batch_id }} 批、台账版本 {{ reconcile_result.ledger_revision }}；
+      本街 {{ reconcile_result.household_count }} 户，已答领取 {{ reconcile_result.answered_count }} 户。
+    </div>
+
+    <div class="alert {{ 'error' if reconcile_result.mismatch_count else 'success' }}"
+         role="status" data-testid="mismatch-summary">
+      {% if reconcile_result.mismatch_count %}
+        <strong>发现 <span data-testid="mismatch-count">{{ reconcile_result.mismatch_count }}</span>
+          户账面已判明且与已答不符：</strong>
+      {% else %}
+        <strong>没有“账面已判明且与已答不符”的户。</strong>
+      {% endif %}
+    </div>
+
+    {% if reconcile_result.mismatches %}
+    <div class="table-wrap">
+      <table data-testid="mismatch-table">
+        <thead>
+          <tr><th>样本户号</th><th>账面判定</th><th>账面领取</th><th>已答领取</th><th>说明</th><th>未冲销发放</th><th>缺原发放号</th></tr>
+        </thead>
+        <tbody>
+        {% for m in reconcile_result.mismatches %}
+          <tr data-testid="mismatch-row" data-household="{{ m.household_id }}">
+            <td class="mono">{{ m.household_id }}</td>
+            <td><span class="tag {{ m.status }}">{{ m.status_label }}</span></td>
+            <td>{{ '已领' if m.book_received == 1 else ('未领' if m.book_received == 0 else '待核') }}</td>
+            <td>{{ '是（领）' if m.answer_received == 1 else '否（没领）' }}</td>
+            <td>{{ m.message }}</td>
+            <td class="mono small">{{ m.unreversed_issues | join('、') }}</td>
+            <td class="mono small missing-serials">{{ m.missing_originals | join('、') }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+
+    <details open>
+      <summary>本街逐户核对明细（{{ reconcile_result.households|length }} 户）</summary>
+      <div class="table-wrap">
+        <table data-testid="reconcile-household-table">
+          <thead>
+            <tr><th>户号</th><th>最新已答领取</th><th>账面判定</th><th>是否判明</th><th>缺原发放号</th></tr>
+          </thead>
+          <tbody>
+          {% for h in reconcile_result.households %}
+            <tr data-household="{{ h.household_id }}">
+              <td class="mono">{{ h.household_id }}</td>
+              <td data-field="answer-received">
+                {% if h.answer_received is none %}<span class="tag blank">未答</span>
+                {% elif h.answer_received == 1 %}<span class="tag yes">是</span>
+                {% else %}<span class="tag no">否</span>{% endif %}
+              </td>
+              <td><span class="tag {{ h.status }}" data-testid="verdict-status">{{ h.status_label }}</span></td>
+              <td>{{ '是' if h.decisive else '否' }}</td>
+              <td class="mono small missing-serials">
+                {% if h.missing_originals %}
+                  <span data-testid="missing-original">{{ h.missing_originals | join('、') }}</span>
+                {% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </details>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h1>当前调查批的逐户账面判定</h1>
+  {% if ledger and ledger.households %}
+  <div class="table-wrap">
+    <table data-testid="verdict-table">
+      <thead>
+        <tr><th>样本户号</th><th>街道</th><th>账面判定</th><th>流水笔数</th>
+            <th>未冲销发放号</th><th>已冲销发放号</th><th>待核：所缺原发放号</th><th>调查中已答领取</th></tr>
+      </thead>
+      <tbody>
+      {% for v in ledger.households %}
+        <tr data-testid="verdict-row" data-household="{{ v.household_id }}" data-status="{{ v.status }}">
+          <td class="mono">{{ v.household_id }}</td>
+          <td>{{ v.street or '（不在调查户中）' }}</td>
+          <td><span class="tag {{ v.status }}" data-testid="verdict-status">{{ v.status_label }}</span></td>
+          <td>{{ v.entry_count }}</td>
+          <td class="mono small">{{ v.unreversed_issues | join('、') }}</td>
+          <td class="mono small">{{ v.reversed_issues | join('、') }}</td>
+          <td class="mono small missing-serials">
+            {% if v.missing_originals %}
+              <strong class="pending-text" data-testid="missing-original">缺少：{{ v.missing_originals | join('、') }}</strong>
+            {% endif %}
+          </td>
+          <td>
+            {% if v.answer_received is none %}<span class="tag blank">未答/无此户</span>
+            {% elif v.answer_received == 1 %}<span class="tag yes">是</span>
+            {% else %}<span class="tag no">否</span>{% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+    <div class="alert warning" data-testid="ledger-empty">
+      当前调查批还没有任何台账流水。可在上方上传 CSV，或先
+      <a href="{{ url_for('ledger_sample_csv') }}">下载台账样例</a> /
+      <a href="{{ url_for('index') }}">载入调查样例</a> 后再试。
+    </div>
+  {% endif %}
+</section>
+
+<section class="card">
+  <h2>台账流水底账（当前调查批 {{ status.batch_id if status else '-' }}，共 {{ ledger.total_entries if ledger else 0 }} 笔）</h2>
+  {% if ledger and ledger.entries %}
+  <div class="table-wrap">
+    <table data-testid="ledger-table">
+      <thead>
+        <tr><th>流水号</th><th>样本户号</th><th>类型</th><th>原发放号</th><th>来源</th><th>入账时间</th></tr>
+      </thead>
+      <tbody>
+      {% for e in ledger.entries %}
+        <tr data-testid="ledger-entry" data-serial="{{ e.serial }}">
+          <td class="mono">{{ e.serial }}</td>
+          <td class="mono">{{ e.household_id }}</td>
+          <td>
+            {% if e.kind == 'issue' %}<span class="tag issue">发放</span>
+            {% else %}<span class="tag reversal">全额冲销</span>{% endif %}
+          </td>
+          <td class="mono">{{ e.original_serial or '' }}</td>
+          <td class="muted small">{{ e.source }}</td>
+          <td class="muted small mono">{{ e.created_at }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+    <p class="muted">暂无流水。</p>
+  {% endif %}
+</section>
+
+{% endblock %}

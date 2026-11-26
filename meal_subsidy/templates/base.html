@@ -13,7 +13,9 @@
     <nav>
       <a href="{{ url_for('index') }}">导入</a>
       <a href="{{ url_for('households_page') }}">逐户数据/回访</a>
-      <a href="{{ url_for('compare_route') }}">街道比较</a>
+      {# 该视图叠加了多个 /api 别名，url_for 可能选到 JSON 别名，导航固定用页面路径 #}
+      <a href="/compare">街道比较</a>
+      <a href="{{ url_for('ledger_page') }}">台账冲销核对</a>
       <a href="{{ url_for('sample_csv') }}">样例CSV</a>
     </nav>
   </div>

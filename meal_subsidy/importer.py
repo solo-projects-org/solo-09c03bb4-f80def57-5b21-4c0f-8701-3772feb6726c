@@ -485,3 +485,25 @@ def merge_callback_items(
                     f"{current[field]} 与 {value}。"
                 )
     return merged, errors, duplicates
+
+
+# 台账解析/校验逻辑放在独立的 ledger 模块；这里通过模块级 __getattr__ 懒导出，
+# 既允许 `from meal_subsidy.importer import parse_ledger_csv`，又避免循环导入。
+_LEDGER_LAZY_EXPORTS = {
+    "LedgerEntry": "LedgerEntry",
+    "parse_ledger_csv": "parse_ledger_csv",
+    "parse_ledger_payload": "parse_ledger_payload",
+    "parse_ledger_kind": "parse_ledger_kind",
+    "merge_ledger_entries": "merge_entries",
+    "validate_ledger_batch": "validate_ledger_batch",
+    "adjudicate_household": "adjudicate_household",
+    "adjudicate_all": "adjudicate_all",
+}
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LEDGER_LAZY_EXPORTS:
+        from . import ledger as _ledger
+
+        return getattr(_ledger, _LEDGER_LAZY_EXPORTS[name])
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

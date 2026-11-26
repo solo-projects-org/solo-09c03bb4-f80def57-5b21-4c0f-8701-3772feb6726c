@@ -119,3 +119,17 @@ tbody tr:hover { background: #f8fafc; }
 .bound.min .big { color: #1d4ed8; }
 .bound.max .big { color: #15803d; }
 .fraction { color: var(--muted); margin-top: 8px; font-weight: 650; }
+
+/* 台账账面判定标签 */
+.tag.received, .tag.issue { background: #dcfce7; color: #166534; }
+.tag.not_received { background: #dbeafe; color: #1e40af; }
+.tag.pending, .tag.reversal { background: #fef3c7; color: #92400e; }
+.tag.no_record { background: #e5e7eb; color: #4b5563; }
+.pending-text { color: #b45309; }
+.missing-serials { color: #92400e; }
+tr[data-testid="mismatch-row"] { background: #fef2f2; }
+tr[data-testid="mismatch-row"]:hover { background: #fee2e2; }
+.demo-steps { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 10px; }
+@media (max-width: 760px) { .demo-steps { grid-template-columns: 1fr; } }
+.demo-step .button { width: 100%; text-align: left; }
+code { background: #eef2ff; padding: 1px 5px; border-radius: 5px; font-size: 12.5px; }

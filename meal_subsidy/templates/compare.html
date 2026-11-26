@@ -11,7 +11,7 @@
   {% if not status or not status.has_data %}
     <div class="alert warning">请先<a href="{{ url_for('index') }}">导入 CSV 和全区核定数</a>，或载入可试样例。</div>
   {% else %}
-  <form id="compare-form" class="form compare-form" method="get" action="{{ url_for('compare_route') }}">
+  <form id="compare-form" class="form compare-form" method="get" action="/compare">
     <label>
       第一条街道（被减数）
       <select id="street1" name="street1" required>
